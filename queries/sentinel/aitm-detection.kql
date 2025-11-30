@@ -1,0 +1,223 @@
+// ============================================================================
+// ADVERSARY-IN-THE-MIDDLE (AiTM) DETECTION QUERIES
+// Target: Storm-0485, Star Blizzard, Evilginx operators
+// MITRE ATT&CK: T1557, T1539, T1550.001
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Query: AiTM-001
+// Name: Session Token Replay Detection
+// Description: Same session used from multiple IP addresses
+// Severity: Critical
+// ----------------------------------------------------------------------------
+SigninLogs
+| where TimeGenerated > ago(24h)
+| where ResultType == 0
+| extend SessionId = coalesce(
+    tostring(parse_json(AuthenticationDetails)[0].sessionId),
+    CorrelationId
+)
+| where isnotempty(SessionId)
+| summarize
+    IPAddresses = make_set(IPAddress),
+    Locations = make_set(Location),
+    UserAgents = make_set(UserAgent),
+    ASNs = make_set(AutonomousSystemNumber),
+    FirstSeen = min(TimeGenerated),
+    LastSeen = max(TimeGenerated),
+    SignInCount = count()
+    by UserPrincipalName, SessionId
+| where array_length(IPAddresses) > 1
+| extend TimeDeltaMinutes = datetime_diff('minute', LastSeen, FirstSeen)
+| where TimeDeltaMinutes < 120
+| extend SuspicionScore = 
+    array_length(IPAddresses) * 2 +
+    array_length(Locations) * 3 +
+    iff(TimeDeltaMinutes < 30, 5, 0)
+| where SuspicionScore >= 5
+| project
+    UserPrincipalName,
+    SessionId,
+    IPAddresses,
+    Locations,
+    ASNs,
+    UserAgents,
+    TimeDeltaMinutes,
+    SuspicionScore,
+    SignInCount
+| order by SuspicionScore desc
+
+// ----------------------------------------------------------------------------
+// Query: AiTM-002
+// Name: VPS Infrastructure Sign-in After MFA
+// Description: MFA-protected sign-in from known VPS providers
+// Severity: High
+// ----------------------------------------------------------------------------
+let VPSASNs = dynamic([
+    "AS14061", "AS16276", "AS24940", "AS14618", "AS396982",
+    "AS8075", "AS13335", "AS20473", "AS63949", "AS16509",
+    "AS15169", "AS36352", "AS46606", "AS62567"
+]);
+SigninLogs
+| where TimeGenerated > ago(24h)
+| where ResultType == 0
+| where AutonomousSystemNumber in (VPSASNs)
+| where AuthenticationRequirement == "multiFactorAuthentication"
+| where UserAgent !has_any ("Azure", "Microsoft", "PowerShell", "MSAL")
+| where AppDisplayName !in ("Azure Portal", "Microsoft Azure CLI", "My Apps")
+| project
+    TimeGenerated,
+    UserPrincipalName,
+    IPAddress,
+    Location,
+    AutonomousSystemNumber,
+    AppDisplayName,
+    UserAgent,
+    ConditionalAccessStatus,
+    RiskLevelDuringSignIn
+| order by TimeGenerated desc
+
+// ----------------------------------------------------------------------------
+// Query: AiTM-003
+// Name: Evilginx Pattern - Auth Then Different IP Access
+// Description: MFA auth followed by data access from different location
+// Severity: Critical
+// ----------------------------------------------------------------------------
+let AuthEvents = SigninLogs
+| where TimeGenerated > ago(24h)
+| where ResultType == 0
+| where AuthenticationRequirement == "multiFactorAuthentication"
+| project
+    AuthTime = TimeGenerated,
+    UserPrincipalName,
+    AuthIP = IPAddress,
+    AuthLocation = Location,
+    AuthASN = AutonomousSystemNumber,
+    AuthUserAgent = UserAgent;
+SigninLogs
+| where TimeGenerated > ago(24h)
+| where ResultType == 0
+| where AppDisplayName has_any ("Graph", "Outlook", "SharePoint", "OneDrive", "Exchange")
+| join kind=inner AuthEvents on UserPrincipalName
+| where TimeGenerated > AuthTime
+| where TimeGenerated < AuthTime + 30m
+| where IPAddress != AuthIP
+| extend TimeDeltaSeconds = datetime_diff('second', TimeGenerated, AuthTime)
+| where TimeDeltaSeconds > 30 and TimeDeltaSeconds < 1800
+| project
+    UserPrincipalName,
+    AuthTime,
+    AuthIP,
+    AuthLocation,
+    AuthASN,
+    AccessTime = TimeGenerated,
+    AccessIP = IPAddress,
+    AccessLocation = Location,
+    TimeDeltaSeconds,
+    AppDisplayName,
+    AuthUserAgent,
+    UserAgent
+| order by TimeDeltaSeconds asc
+
+// ----------------------------------------------------------------------------
+// Query: AiTM-004
+// Name: Rapid Data Access Post-MFA from VPS
+// Description: Comprehensive AiTM pattern correlation
+// Severity: Critical
+// ----------------------------------------------------------------------------
+let VPSASNs = dynamic(["AS14061", "AS16276", "AS24940", "AS14618", "AS396982"]);
+let MFAAuth = SigninLogs
+| where TimeGenerated > ago(24h)
+| where ResultType == 0
+| where AuthenticationRequirement == "multiFactorAuthentication"
+| project
+    AuthTime = TimeGenerated,
+    UserPrincipalName,
+    AuthIP = IPAddress,
+    AuthLocation = Location,
+    AuthASN = AutonomousSystemNumber;
+MicrosoftGraphActivityLogs
+| where TimeGenerated > ago(24h)
+| where RequestUri has_any ("/messages", "/mailFolders", "/drive", "/files")
+| join kind=inner MFAAuth on $left.UserId == $right.UserPrincipalName
+| where TimeGenerated > AuthTime
+| where TimeGenerated < AuthTime + 1h
+| where IPAddress != AuthIP
+| extend IsVPSAccess = AutonomousSystemNumber in (VPSASNs)
+| summarize
+    DataAccessCount = count(),
+    UniqueEndpoints = dcount(RequestUri),
+    VPSAccessCount = countif(IsVPSAccess),
+    AccessIPs = make_set(IPAddress)
+    by UserPrincipalName, AuthTime, AuthIP, AuthLocation
+| where DataAccessCount >= 5 or VPSAccessCount > 0
+| project
+    UserPrincipalName,
+    AuthTime,
+    AuthIP,
+    AuthLocation,
+    DataAccessCount,
+    UniqueEndpoints,
+    VPSAccessCount,
+    AccessIPs
+| order by DataAccessCount desc
+
+// ----------------------------------------------------------------------------
+// Query: AiTM-005
+// Name: Post-AiTM Persistence - Inbox Rule Creation
+// Description: Inbox rules created after suspicious sign-in
+// Severity: High
+// ----------------------------------------------------------------------------
+let VPSASNs = dynamic(["AS14061", "AS16276", "AS24940", "AS14618"]);
+let SuspiciousSignins = SigninLogs
+| where TimeGenerated > ago(7d)
+| where ResultType == 0
+| where AutonomousSystemNumber in (VPSASNs) or RiskLevelDuringSignIn in ("medium", "high")
+| project SigninTime = TimeGenerated, UserPrincipalName, SigninIP = IPAddress;
+OfficeActivity
+| where TimeGenerated > ago(7d)
+| where Operation in ("New-InboxRule", "Set-InboxRule", "Enable-InboxRule")
+| join kind=inner SuspiciousSignins on $left.UserId == $right.UserPrincipalName
+| where TimeGenerated > SigninTime
+| where TimeGenerated < SigninTime + 24h
+| extend RuleParams = tostring(Parameters)
+| where RuleParams has_any ("ForwardTo", "RedirectTo", "DeleteMessage", "MoveToFolder")
+| project
+    RuleCreated = TimeGenerated,
+    UserId,
+    Operation,
+    RuleParams,
+    SigninTime,
+    SigninIP,
+    ClientIP,
+    HoursAfterSignin = datetime_diff('hour', TimeGenerated, SigninTime)
+| order by HoursAfterSignin asc
+
+// ----------------------------------------------------------------------------
+// Query: AiTM-006
+// Name: Lookalike Domain Sign-in Detection
+// Description: Sign-ins where referrer suggests phishing domain
+// Severity: High
+// Note: Requires proxy logs or enhanced telemetry
+// ----------------------------------------------------------------------------
+DeviceNetworkEvents
+| where TimeGenerated > ago(24h)
+| where RemoteUrl has_any ("login", "signin", "auth", "microsoft", "office")
+| where RemoteUrl !has "microsoft.com" 
+    and RemoteUrl !has "microsoftonline.com"
+    and RemoteUrl !has "office.com"
+    and RemoteUrl !has "live.com"
+| extend Domain = extract(@"https?://([^/]+)", 1, RemoteUrl)
+| where Domain matches regex @"(?i)(m[i1]cr[o0]s[o0]ft|0ff[i1]ce|l[o0]g[i1]n|0utl[o0][o0]k)"
+| summarize
+    ConnectionCount = count(),
+    Devices = dcount(DeviceId),
+    DeviceList = make_set(DeviceName, 10)
+    by Domain
+| where ConnectionCount >= 1
+| project
+    Domain,
+    ConnectionCount,
+    Devices,
+    DeviceList
+| order by ConnectionCount desc

@@ -1,0 +1,47 @@
+# Advanced Phishing IOC Infrastructure Database
+# Format: CSV
+# Last Updated: November 2025
+# Note: IPs rotate frequently - focus on ASNs and behavioral patterns
+#
+# Fields: type,value,actor,technique,first_seen,last_seen,confidence,notes
+
+type,value,actor,technique,first_seen,last_seen,confidence,notes
+asn,AS14061,Multiple,Device Code/AiTM,2024-08,2025-11,high,DigitalOcean - Frequently used for phishing infrastructure
+asn,AS16276,Multiple,Device Code/AiTM,2024-08,2025-11,high,OVH - European VPS provider
+asn,AS24940,Multiple,Device Code/AiTM,2024-08,2025-11,high,Hetzner - German hosting provider
+asn,AS14618,Multiple,AiTM,2024-01,2025-11,medium,AWS EC2 - Used for temporary infrastructure
+asn,AS396982,Multiple,AiTM,2024-01,2025-11,medium,Google Cloud - Occasional use
+asn,AS8075,Multiple,Device Code,2024-08,2025-11,medium,Microsoft Azure - Sometimes abused
+asn,AS13335,Multiple,AiTM,2024-01,2025-11,medium,Cloudflare - Used for proxying
+asn,AS20473,Storm-0485,AiTM,2024-06,2025-11,high,Vultr - Frequent AiTM infrastructure
+asn,AS63949,Multiple,Device Code,2024-08,2025-11,medium,Linode/Akamai
+asn,AS46606,Storm-2372,Device Code,2024-10,2025-11,high,Unified Layer
+asn,AS36352,Storm-2372,Device Code,2024-10,2025-11,medium,ColoCrossing
+asn,AS62567,Multiple,AiTM,2024-03,2025-11,medium,DigitalOcean secondary
+asn,AS16509,Multiple,AiTM,2024-01,2025-11,medium,AWS secondary range
+asn,AS15169,Multiple,Various,2024-01,2025-11,low,Google - Legitimate use common
+domain_pattern,*-login.com,Storm-0485,AiTM,2024-06,2025-11,medium,Typosquatting pattern
+domain_pattern,*microsft*.com,Multiple,AiTM,2024-01,2025-11,high,Common typosquat
+domain_pattern,*0ffice*.com,Multiple,AiTM,2024-01,2025-11,high,Common typosquat
+domain_pattern,*0utlook*.com,Multiple,AiTM,2024-01,2025-11,high,Common typosquat
+domain_pattern,*-secure-*.com,Multiple,AiTM,2024-01,2025-11,medium,Lure domain pattern
+domain_pattern,*-verify-*.com,Multiple,AiTM,2024-01,2025-11,medium,Lure domain pattern
+domain_pattern,*.blob.core.windows.net/*login*,Multiple,Blob URI,2024-06,2025-11,high,Blob storage phishing
+user_agent,python-requests/*,Storm-2372,Device Code,2024-08,2025-11,high,Automated tooling indicator
+user_agent,python-urllib3/*,Storm-2372,Device Code,2024-08,2025-11,high,Automated tooling indicator
+user_agent,aiohttp/*,Multiple,Device Code,2024-08,2025-11,medium,Async Python tooling
+user_agent,Go-http-client/*,Multiple,Device Code,2024-08,2025-11,medium,Go-based tooling
+user_agent,axios/*,Multiple,OAuth,2024-01,2025-11,medium,Node.js tooling
+user_agent,curl/*,Multiple,Various,2024-01,2025-11,low,May be legitimate
+user_agent,wget/*,Multiple,Various,2024-01,2025-11,low,May be legitimate
+app_id,d3590ed6-52b3-4102-aeff-aad2292ab01c,Multiple,Device Code,2024-08,2025-11,medium,Microsoft Office - Often abused
+app_id,1fec8e78-bce4-4aaf-ab1b-5451cc387264,Multiple,Device Code,2024-08,2025-11,medium,Microsoft Teams - Often abused
+app_id,04b07795-8ddb-461a-bbee-02f9e1bf7b46,Multiple,Device Code,2024-08,2025-11,low,Azure CLI - Mostly legitimate
+keyword,password,Storm-2372,Device Code,2024-08,2025-11,high,Graph API search term
+keyword,credential,Storm-2372,Device Code,2024-08,2025-11,high,Graph API search term
+keyword,admin,Storm-2372,Device Code,2024-08,2025-11,high,Graph API search term
+keyword,secret,Storm-2372,Device Code,2024-08,2025-11,high,Graph API search term
+keyword,mfa,Storm-2372,Device Code,2024-08,2025-11,medium,Graph API search term
+keyword,vpn,Storm-2372,Device Code,2024-08,2025-11,medium,Graph API search term
+keyword,token,Storm-2372,Device Code,2024-08,2025-11,medium,Graph API search term
+keyword,certificate,Storm-2372,Device Code,2024-08,2025-11,medium,Graph API search term

@@ -1,0 +1,381 @@
+// ============================================================================
+// ADVANCED THREAT HUNTING QUERIES
+// Multi-signal correlation and comprehensive hunting
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Query: Hunt-001
+// Name: Multi-Signal Phishing Compromise Scoring
+// Description: Comprehensive risk scoring across all attack vectors
+// Severity: Variable (based on score)
+// ----------------------------------------------------------------------------
+let TimeWindow = 7d;
+let VPSASNs = dynamic(["AS14061", "AS16276", "AS24940", "AS14618", "AS396982", "AS8075"]);
+// Gather signals
+let DeviceCodeAuth = SigninLogs
+| where TimeGenerated > ago(TimeWindow)
+| where AuthenticationProtocol == "deviceCode"
+| where ResultType == 0
+| summarize DeviceCodeCount = count(), DeviceCodeTime = min(TimeGenerated) by UserPrincipalName
+| extend HasDeviceCode = true;
+let RiskySignins = SigninLogs
+| where TimeGenerated > ago(TimeWindow)
+| where ResultType == 0
+| where RiskLevelDuringSignIn in ("medium", "high") or RiskState == "atRisk"
+| summarize RiskySigninCount = count() by UserPrincipalName
+| extend HasRiskySignin = true;
+let VPSSignins = SigninLogs
+| where TimeGenerated > ago(TimeWindow)
+| where ResultType == 0
+| where AutonomousSystemNumber in (VPSASNs)
+| summarize VPSSigninCount = count() by UserPrincipalName
+| extend HasVPSSignin = true;
+let OAuthConsents = AuditLogs
+| where TimeGenerated > ago(TimeWindow)
+| where OperationName == "Consent to application"
+| extend UserPrincipalName = tostring(InitiatedBy.user.userPrincipalName)
+| summarize OAuthConsentCount = count() by UserPrincipalName
+| extend HasOAuthConsent = true;
+let InboxRules = OfficeActivity
+| where TimeGenerated > ago(TimeWindow)
+| where Operation has "InboxRule"
+| where Parameters has_any ("ForwardTo", "RedirectTo", "DeleteMessage")
+| summarize InboxRuleCount = count() by UserPrincipalName = UserId
+| extend HasInboxRule = true;
+// Combine signals
+SigninLogs
+| where TimeGenerated > ago(TimeWindow)
+| where ResultType == 0
+| distinct UserPrincipalName
+| join kind=leftouter DeviceCodeAuth on UserPrincipalName
+| join kind=leftouter RiskySignins on UserPrincipalName
+| join kind=leftouter VPSSignins on UserPrincipalName
+| join kind=leftouter OAuthConsents on UserPrincipalName
+| join kind=leftouter InboxRules on UserPrincipalName
+// Calculate risk score
+| extend TotalScore = 
+    iff(HasDeviceCode == true, 3, 0) +
+    iff(HasRiskySignin == true, 2, 0) +
+    iff(HasVPSSignin == true, 2, 0) +
+    iff(HasOAuthConsent == true, 2, 0) +
+    iff(HasInboxRule == true, 3, 0)
+| where TotalScore >= 4
+| extend Severity = case(
+    TotalScore >= 8, "Critical",
+    TotalScore >= 6, "High",
+    TotalScore >= 4, "Medium",
+    "Low"
+)
+| extend Signals = strcat(
+    iff(HasDeviceCode == true, "DeviceCode ", ""),
+    iff(HasRiskySignin == true, "RiskySignin ", ""),
+    iff(HasVPSSignin == true, "VPSSignin ", ""),
+    iff(HasOAuthConsent == true, "OAuthConsent ", ""),
+    iff(HasInboxRule == true, "InboxRule ", "")
+)
+| project
+    UserPrincipalName,
+    TotalScore,
+    Severity,
+    Signals,
+    DeviceCodeCount = coalesce(DeviceCodeCount, 0),
+    RiskySigninCount = coalesce(RiskySigninCount, 0),
+    VPSSigninCount = coalesce(VPSSigninCount, 0),
+    OAuthConsentCount = coalesce(OAuthConsentCount, 0),
+    InboxRuleCount = coalesce(InboxRuleCount, 0)
+| order by TotalScore desc
+
+// ----------------------------------------------------------------------------
+// Query: Hunt-002
+// Name: Complete User Compromise Timeline
+// Description: Full activity timeline for investigation
+// Severity: Investigation
+// ----------------------------------------------------------------------------
+let TargetUser = "<UserPrincipalName>"; // Replace with target
+let InvestigationStart = ago(14d);
+union
+// Sign-in events
+(SigninLogs 
+| where TimeGenerated > InvestigationStart 
+| where UserPrincipalName == TargetUser
+| project 
+    TimeGenerated, 
+    Source = "SignIn", 
+    Activity = AppDisplayName, 
+    Details = strcat("IP: ", IPAddress, " | Location: ", Location, " | Protocol: ", AuthenticationProtocol),
+    Result = iff(ResultType == 0, "Success", strcat("Failed: ", ResultType)),
+    RiskLevel = RiskLevelDuringSignIn),
+// Audit events
+(AuditLogs 
+| where TimeGenerated > InvestigationStart 
+| where TargetResources has TargetUser or tostring(InitiatedBy) has TargetUser
+| project 
+    TimeGenerated, 
+    Source = "AuditLog", 
+    Activity = OperationName, 
+    Details = tostring(TargetResources),
+    Result = tostring(Result),
+    RiskLevel = ""),
+// Office activity
+(OfficeActivity 
+| where TimeGenerated > InvestigationStart 
+| where UserId == TargetUser
+| project 
+    TimeGenerated, 
+    Source = "Office365", 
+    Activity = Operation, 
+    Details = strcat("Workload: ", OfficeWorkload, " | Object: ", OfficeObjectId),
+    Result = ResultStatus,
+    RiskLevel = ""),
+// Graph API activity
+(MicrosoftGraphActivityLogs 
+| where TimeGenerated > InvestigationStart 
+| where UserId == TargetUser
+| project 
+    TimeGenerated, 
+    Source = "GraphAPI", 
+    Activity = strcat(RequestMethod, " ", RequestUri), 
+    Details = strcat("Status: ", ResponseStatusCode, " | IP: ", IPAddress),
+    Result = iff(ResponseStatusCode >= 200 and ResponseStatusCode < 300, "Success", "Error"),
+    RiskLevel = ""),
+// Email events
+(EmailEvents
+| where TimeGenerated > InvestigationStart
+| where SenderFromAddress == TargetUser or RecipientEmailAddress == TargetUser
+| project
+    TimeGenerated,
+    Source = "Email",
+    Activity = strcat(EmailDirection, ": ", Subject),
+    Details = strcat("From: ", SenderFromAddress, " | To: ", RecipientEmailAddress),
+    Result = DeliveryAction,
+    RiskLevel = "")
+| order by TimeGenerated asc
+
+// ----------------------------------------------------------------------------
+// Query: Hunt-003
+// Name: Lateral Movement Detection
+// Description: Internal phishing following initial compromise
+// Severity: High
+// ----------------------------------------------------------------------------
+let TimeWindow = 7d;
+// Identify potentially compromised users
+let CompromisedUsers = SigninLogs
+| where TimeGenerated > ago(TimeWindow)
+| where AuthenticationProtocol == "deviceCode" or RiskLevelDuringSignIn in ("medium", "high")
+| where ResultType == 0
+| distinct UserPrincipalName;
+// Find emails sent by compromised users containing suspicious content
+EmailEvents
+| where TimeGenerated > ago(TimeWindow)
+| where SenderFromAddress in (CompromisedUsers)
+| where EmailDirection == "Outbound" or EmailDirection == "Intra-org"
+| join kind=inner (
+    EmailUrlInfo
+    | where TimeGenerated > ago(TimeWindow)
+    | where Url has_any ("devicelogin", "blob.core.windows.net", "sharepoint.com/personal")
+) on NetworkMessageId
+| project
+    TimeGenerated,
+    Sender = SenderFromAddress,
+    Recipients = RecipientEmailAddress,
+    Subject,
+    SuspiciousUrl = Url,
+    DeliveryAction
+| order by TimeGenerated desc
+
+// ----------------------------------------------------------------------------
+// Query: Hunt-004
+// Name: Token Theft Infrastructure
+// Description: Identify attacker infrastructure patterns
+// Severity: High
+// ----------------------------------------------------------------------------
+let TimeWindow = 30d;
+SigninLogs
+| where TimeGenerated > ago(TimeWindow)
+| where ResultType == 0
+| where AuthenticationProtocol == "deviceCode" 
+    or RiskLevelDuringSignIn in ("medium", "high")
+| summarize
+    Users = make_set(UserPrincipalName),
+    UserCount = dcount(UserPrincipalName),
+    FirstSeen = min(TimeGenerated),
+    LastSeen = max(TimeGenerated),
+    Apps = make_set(AppDisplayName)
+    by IPAddress, AutonomousSystemNumber, Location
+| where UserCount >= 2  // Same IP targeting multiple users
+| extend InfraType = case(
+    AutonomousSystemNumber in ("AS14061", "AS16276", "AS24940"), "VPS",
+    AutonomousSystemNumber in ("AS14618", "AS396982", "AS8075"), "Cloud",
+    Location has "Tor", "Tor",
+    "Unknown"
+)
+| project
+    IPAddress,
+    AutonomousSystemNumber,
+    Location,
+    InfraType,
+    UserCount,
+    Users,
+    Apps,
+    FirstSeen,
+    LastSeen
+| order by UserCount desc
+
+// ----------------------------------------------------------------------------
+// Query: Hunt-005
+// Name: Data Exfiltration Pattern Detection
+// Description: Unusual data access patterns indicating exfiltration
+// Severity: High
+// ----------------------------------------------------------------------------
+let TimeWindow = 7d;
+let ExfilThreshold = 100; // MB
+MicrosoftGraphActivityLogs
+| where TimeGenerated > ago(TimeWindow)
+| where RequestMethod == "GET"
+| where RequestUri has_any ("/content", "/messages", "/attachments", "/drive/items")
+| summarize
+    RequestCount = count(),
+    TotalBytes = sum(ResponseSizeBytes),
+    UniqueEndpoints = dcount(RequestUri),
+    FirstRequest = min(TimeGenerated),
+    LastRequest = max(TimeGenerated)
+    by UserId, bin(TimeGenerated, 1h)
+| extend TotalMB = round(TotalBytes / 1048576.0, 2)
+| where TotalMB > ExfilThreshold or RequestCount > 500
+| extend ExfilScore = 
+    iff(TotalMB > 500, 5, 0) +
+    iff(TotalMB > 100, 3, 0) +
+    iff(RequestCount > 1000, 3, 0) +
+    iff(RequestCount > 500, 2, 0)
+| where ExfilScore >= 3
+| project
+    TimeWindow = TimeGenerated,
+    UserId,
+    RequestCount,
+    TotalMB,
+    UniqueEndpoints,
+    ExfilScore,
+    FirstRequest,
+    LastRequest
+| order by ExfilScore desc, TotalMB desc
+
+// ----------------------------------------------------------------------------
+// Query: Hunt-006
+// Name: Suspicious Automation Patterns
+// Description: Detect programmatic access patterns typical of attacker tools
+// Severity: Medium-High
+// ----------------------------------------------------------------------------
+let TimeWindow = 24h;
+SigninLogs
+| where TimeGenerated > ago(TimeWindow)
+| where ResultType == 0
+| where UserAgent has_any (
+    "python-requests", "python-urllib", "aiohttp",
+    "Go-http-client", "curl", "wget", "axios",
+    "node-fetch", "httpx", "requests/"
+)
+| summarize
+    SignInCount = count(),
+    UniqueApps = dcount(AppDisplayName),
+    Apps = make_set(AppDisplayName),
+    UniqueIPs = dcount(IPAddress),
+    IPs = make_set(IPAddress, 10),
+    FirstSeen = min(TimeGenerated),
+    LastSeen = max(TimeGenerated)
+    by UserPrincipalName, UserAgent
+| extend SuspicionScore = 
+    iff(SignInCount > 50, 3, 0) +
+    iff(UniqueIPs > 3, 2, 0) +
+    iff(UserAgent has "python", 2, 0)
+| where SuspicionScore >= 2
+| project
+    UserPrincipalName,
+    UserAgent,
+    SignInCount,
+    UniqueApps,
+    Apps,
+    UniqueIPs,
+    IPs,
+    SuspicionScore,
+    FirstSeen,
+    LastSeen
+| order by SuspicionScore desc
+
+// ----------------------------------------------------------------------------
+// Query: Hunt-007
+// Name: MFA Method Manipulation
+// Description: Detect attacker adding MFA methods for persistence
+// Severity: High
+// ----------------------------------------------------------------------------
+let TimeWindow = 7d;
+let SuspiciousUsers = SigninLogs
+| where TimeGenerated > ago(TimeWindow)
+| where AuthenticationProtocol == "deviceCode" or RiskLevelDuringSignIn in ("medium", "high")
+| where ResultType == 0
+| distinct UserPrincipalName;
+AuditLogs
+| where TimeGenerated > ago(TimeWindow)
+| where OperationName has_any (
+    "User registered security info",
+    "User registered all required security info",
+    "Admin registered security info",
+    "User started security info registration"
+)
+| extend TargetUser = tostring(TargetResources[0].userPrincipalName)
+| extend InitiatingUser = tostring(InitiatedBy.user.userPrincipalName)
+| extend InitiatingIP = tostring(InitiatedBy.user.ipAddress)
+| where TargetUser in (SuspiciousUsers) or InitiatingUser in (SuspiciousUsers)
+| mv-expand ModifiedProperty = TargetResources[0].modifiedProperties
+| extend PropertyName = tostring(ModifiedProperty.displayName)
+| extend PropertyValue = tostring(ModifiedProperty.newValue)
+| project
+    TimeGenerated,
+    OperationName,
+    TargetUser,
+    InitiatingUser,
+    InitiatingIP,
+    PropertyName,
+    PropertyValue,
+    CorrelationId
+| order by TimeGenerated desc
+
+// ----------------------------------------------------------------------------
+// Query: Hunt-008
+// Name: Cross-Tenant Attack Correlation
+// Description: Identify attacks spanning multiple tenants (PhaaS indicator)
+// Severity: High
+// Note: Requires cross-workspace query capability
+// ----------------------------------------------------------------------------
+let TimeWindow = 7d;
+let VPSASNs = dynamic(["AS14061", "AS16276", "AS24940"]);
+SigninLogs
+| where TimeGenerated > ago(TimeWindow)
+| where ResultType == 0
+| where AuthenticationProtocol == "deviceCode"
+| where AutonomousSystemNumber in (VPSASNs)
+| summarize
+    VictimCount = dcount(UserPrincipalName),
+    Victims = make_set(UserPrincipalName),
+    TenantCount = dcount(AADTenantId),
+    Tenants = make_set(AADTenantId),
+    Apps = make_set(AppDisplayName),
+    FirstSeen = min(TimeGenerated),
+    LastSeen = max(TimeGenerated)
+    by IPAddress, AutonomousSystemNumber
+| where VictimCount >= 2
+| extend AttackScope = case(
+    TenantCount > 1, "Multi-Tenant Campaign",
+    VictimCount > 5, "Targeted Attack",
+    "Isolated Incident"
+)
+| project
+    IPAddress,
+    AutonomousSystemNumber,
+    AttackScope,
+    VictimCount,
+    TenantCount,
+    Victims,
+    Apps,
+    FirstSeen,
+    LastSeen
+| order by VictimCount desc

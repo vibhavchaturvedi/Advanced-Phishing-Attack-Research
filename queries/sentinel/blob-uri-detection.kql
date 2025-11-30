@@ -1,0 +1,287 @@
+// ============================================================================
+// BLOB URI PHISHING DETECTION QUERIES
+// Target: HTML Smuggling, Browser-based credential theft
+// MITRE ATT&CK: T1566.002, T1027.006
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Query: BlobURI-001
+// Name: Email Click to Risky Sign-in Correlation
+// Description: Detect sign-in anomalies following clicks to trusted domains
+// Severity: High
+// ----------------------------------------------------------------------------
+let TrustedIntermediaryDomains = dynamic([
+    "onedrive.live.com", "sharepoint.com", "office.com",
+    "sway.office.com", "forms.office.com", "blob.core.windows.net",
+    "1drv.ms", "aka.ms"
+]);
+let EmailClicks = UrlClickEvents
+| where TimeGenerated > ago(24h)
+| where ActionType == "ClickAllowed"
+| extend ClickedDomain = extract(@"https?://([^/]+)", 1, Url)
+| where ClickedDomain has_any (TrustedIntermediaryDomains)
+| project 
+    ClickTime = TimeGenerated, 
+    AccountUpn, 
+    Url, 
+    ClickedDomain, 
+    NetworkMessageId;
+SigninLogs
+| where TimeGenerated > ago(24h)
+| where ResultType == 0
+| join kind=inner EmailClicks on $left.UserPrincipalName == $right.AccountUpn
+| where TimeGenerated between (ClickTime .. ClickTime + 30m)
+| where RiskLevelDuringSignIn in ("medium", "high")
+    or RiskState == "atRisk"
+    or isnotempty(RiskDetail)
+| project
+    SignInTime = TimeGenerated,
+    UserPrincipalName,
+    ClickTime,
+    ClickedUrl = Url,
+    SignInIP = IPAddress,
+    SignInLocation = Location,
+    RiskLevel = RiskLevelDuringSignIn,
+    RiskDetail,
+    AppDisplayName,
+    TimeDeltaMinutes = datetime_diff('minute', TimeGenerated, ClickTime)
+| order by TimeDeltaMinutes asc
+
+// ----------------------------------------------------------------------------
+// Query: BlobURI-002
+// Name: Azure Blob Storage HTML Access
+// Description: Detect access to HTML files on blob storage
+// Severity: Medium-High
+// ----------------------------------------------------------------------------
+DeviceNetworkEvents
+| where TimeGenerated > ago(24h)
+| where RemoteUrl has ".blob.core.windows.net"
+| extend ParsedUrl = parse_url(RemoteUrl)
+| extend BlobPath = tostring(ParsedUrl.Path)
+| extend BlobHost = tostring(ParsedUrl.Host)
+| extend StorageAccount = extract(@"([^.]+)\.blob\.core\.windows\.net", 1, BlobHost)
+// Flag suspicious patterns
+| extend IsSuspiciousPath = BlobPath has_any (
+    ".html", ".htm", "login", "signin", "verify", 
+    "auth", "secure", "account", "password", "microsoft"
+)
+| extend IsSuspiciousPattern = BlobPath matches regex @"(?i)(login|sign|auth|verify|secure|account|password|credential)"
+| where IsSuspiciousPath or IsSuspiciousPattern
+| summarize
+    AccessCount = count(),
+    Devices = dcount(DeviceId),
+    DeviceList = make_set(DeviceName, 10),
+    Users = make_set(InitiatingProcessAccountName, 10),
+    FirstAccess = min(TimeGenerated),
+    LastAccess = max(TimeGenerated)
+    by StorageAccount, BlobHost, BlobPath
+| project
+    StorageAccount,
+    BlobHost,
+    BlobPath,
+    AccessCount,
+    Devices,
+    DeviceList,
+    Users,
+    FirstAccess,
+    LastAccess
+| order by AccessCount desc
+
+// ----------------------------------------------------------------------------
+// Query: BlobURI-003
+// Name: Browser HTML File Creation (HTML Smuggling)
+// Description: Detect browsers creating local HTML files
+// Severity: High
+// ----------------------------------------------------------------------------
+let BrowserProcesses = dynamic([
+    "chrome.exe", "msedge.exe", "firefox.exe", 
+    "brave.exe", "iexplore.exe", "opera.exe"
+]);
+let SuspiciousFolders = dynamic([
+    "Downloads", "Temp", "AppData\\Local\\Temp", 
+    "INetCache", "Cache", "Temporary Internet Files"
+]);
+DeviceFileEvents
+| where TimeGenerated > ago(24h)
+| where InitiatingProcessFileName in~ (BrowserProcesses)
+| where FileName endswith ".html" or FileName endswith ".htm" or FileName endswith ".hta"
+| where FolderPath has_any (SuspiciousFolders)
+| extend FileCreatedTime = TimeGenerated
+// Correlate with blob storage access
+| join kind=leftouter (
+    DeviceNetworkEvents
+    | where TimeGenerated > ago(24h)
+    | where RemoteUrl has_any ("blob.core.windows.net", "sharepoint.com", "onedrive.live.com")
+    | project DeviceId, NetworkTime = TimeGenerated, RemoteUrl
+) on DeviceId
+| where abs(datetime_diff('second', FileCreatedTime, NetworkTime)) < 300
+| project
+    FileCreatedTime,
+    DeviceName,
+    FileName,
+    FolderPath,
+    FileSize,
+    RemoteUrl,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine,
+    SHA256,
+    TimeDeltaSeconds = datetime_diff('second', FileCreatedTime, NetworkTime)
+| order by FileCreatedTime desc
+
+// ----------------------------------------------------------------------------
+// Query: BlobURI-004
+// Name: Credential POST to Non-Microsoft Domains
+// Description: Form submissions to unusual domains after Microsoft page access
+// Severity: High
+// ----------------------------------------------------------------------------
+let MicrosoftAuthDomains = dynamic([
+    "login.microsoftonline.com", "login.microsoft.com", 
+    "login.live.com", "accounts.google.com"
+]);
+let BrowserProcesses = dynamic(["chrome.exe", "msedge.exe", "firefox.exe"]);
+// Get Microsoft page accesses
+let MicrosoftAccess = DeviceNetworkEvents
+| where TimeGenerated > ago(24h)
+| where InitiatingProcessFileName in~ (BrowserProcesses)
+| where RemoteUrl has_any (MicrosoftAuthDomains)
+| project DeviceId, MicrosoftAccessTime = TimeGenerated, DeviceName;
+// Find POST requests to non-Microsoft domains
+DeviceNetworkEvents
+| where TimeGenerated > ago(24h)
+| where InitiatingProcessFileName in~ (BrowserProcesses)
+| where ActionType == "HttpConnectionInspected" or RemotePort in (80, 443)
+| extend Domain = extract(@"https?://([^/]+)", 1, RemoteUrl)
+| where Domain !in (MicrosoftAuthDomains)
+| where Domain !has "microsoft" and Domain !has "office" and Domain !has "azure"
+| where Domain !has "google" and Domain !has "apple" and Domain !has "facebook"
+| join kind=inner MicrosoftAccess on DeviceId
+| where TimeGenerated between (MicrosoftAccessTime .. MicrosoftAccessTime + 5m)
+| summarize
+    RequestCount = count(),
+    Domains = make_set(Domain, 10)
+    by DeviceName, DeviceId, bin(TimeGenerated, 5m)
+| where RequestCount >= 1
+| project
+    TimeGenerated,
+    DeviceName,
+    Domains,
+    RequestCount
+
+// ----------------------------------------------------------------------------
+// Query: BlobURI-005
+// Name: Redirect Chain to Blob Storage
+// Description: Multi-hop redirects ending at blob storage
+// Severity: Medium
+// ----------------------------------------------------------------------------
+DeviceNetworkEvents
+| where TimeGenerated > ago(24h)
+| where RemoteUrl has ".blob.core.windows.net"
+| extend BlobUrl = RemoteUrl
+| join kind=inner (
+    DeviceNetworkEvents
+    | where TimeGenerated > ago(24h)
+    | where RemoteUrl has_any ("onedrive.live.com", "sharepoint.com", "1drv.ms")
+    | project DeviceId, InitialTime = TimeGenerated, InitialUrl = RemoteUrl
+) on DeviceId
+| where TimeGenerated > InitialTime
+| where TimeGenerated < InitialTime + 5m
+| extend RedirectChainSeconds = datetime_diff('second', TimeGenerated, InitialTime)
+| project
+    DeviceId,
+    DeviceName,
+    InitialTime,
+    InitialUrl,
+    BlobAccessTime = TimeGenerated,
+    BlobUrl,
+    RedirectChainSeconds
+| order by InitialTime desc
+
+// ----------------------------------------------------------------------------
+// Query: BlobURI-006
+// Name: Email with Blob Storage Link
+// Description: Inbound emails containing blob storage URLs
+// Severity: Medium
+// ----------------------------------------------------------------------------
+EmailUrlInfo
+| where TimeGenerated > ago(7d)
+| where Url has ".blob.core.windows.net"
+| extend StorageAccount = extract(@"([^.]+)\.blob\.core\.windows\.net", 1, Url)
+| extend BlobPath = extract(@"blob\.core\.windows\.net(/[^?]+)", 1, Url)
+| join kind=inner (
+    EmailEvents
+    | where TimeGenerated > ago(7d)
+    | where EmailDirection == "Inbound"
+    | project NetworkMessageId, RecipientEmailAddress, SenderFromAddress, Subject, DeliveryAction
+) on NetworkMessageId
+| summarize
+    EmailCount = count(),
+    Recipients = make_set(RecipientEmailAddress, 20),
+    Senders = make_set(SenderFromAddress, 10),
+    Subjects = make_set(Subject, 10)
+    by StorageAccount, BlobPath
+| project
+    StorageAccount,
+    BlobPath,
+    EmailCount,
+    Recipients,
+    Senders,
+    Subjects
+| order by EmailCount desc
+
+// ----------------------------------------------------------------------------
+// Query: BlobURI-007
+// Name: JavaScript Blob URL Creation Detection
+// Description: Browser processes with blob URL patterns in command line
+// Severity: Medium
+// Note: Limited visibility - requires enhanced logging
+// ----------------------------------------------------------------------------
+DeviceProcessEvents
+| where TimeGenerated > ago(24h)
+| where FileName in~ ("chrome.exe", "msedge.exe", "firefox.exe")
+| where ProcessCommandLine has "blob:" or ProcessCommandLine has "data:text/html"
+| project
+    TimeGenerated,
+    DeviceName,
+    FileName,
+    ProcessCommandLine,
+    InitiatingProcessFileName,
+    AccountName
+| order by TimeGenerated desc
+
+// ----------------------------------------------------------------------------
+// Query: BlobURI-008
+// Name: Comprehensive Blob URI Attack Chain
+// Description: Full correlation from email to potential compromise
+// Severity: High
+// ----------------------------------------------------------------------------
+let TimeWindow = 24h;
+// Step 1: Email link clicks
+let EmailClicks = UrlClickEvents
+| where TimeGenerated > ago(TimeWindow)
+| where Url has_any ("onedrive", "sharepoint", "blob.core.windows.net")
+| project ClickTime = TimeGenerated, AccountUpn, InitialUrl = Url;
+// Step 2: Blob storage access
+let BlobAccess = DeviceNetworkEvents
+| where TimeGenerated > ago(TimeWindow)
+| where RemoteUrl has ".blob.core.windows.net"
+| where RemoteUrl has_any (".html", ".htm", "login", "signin")
+| project BlobTime = TimeGenerated, DeviceName, BlobUrl = RemoteUrl, DeviceId;
+// Step 3: Risky sign-ins
+let RiskySignins = SigninLogs
+| where TimeGenerated > ago(TimeWindow)
+| where RiskLevelDuringSignIn in ("medium", "high") or RiskState == "atRisk"
+| where ResultType == 0
+| project SigninTime = TimeGenerated, UserPrincipalName, SigninIP = IPAddress, RiskLevel = RiskLevelDuringSignIn;
+// Correlate
+EmailClicks
+| join kind=leftouter RiskySignins on $left.AccountUpn == $right.UserPrincipalName
+| where SigninTime between (ClickTime .. ClickTime + 1h)
+| project
+    AccountUpn,
+    ClickTime,
+    InitialUrl,
+    SigninTime,
+    SigninIP,
+    RiskLevel,
+    TimeDeltaMinutes = datetime_diff('minute', SigninTime, ClickTime)
+| order by ClickTime desc

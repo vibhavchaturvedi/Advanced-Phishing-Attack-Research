@@ -1,0 +1,338 @@
+// ============================================================================
+// OAUTH APPLICATION ABUSE DETECTION QUERIES
+// Target: Illicit consent grants, malicious applications
+// MITRE ATT&CK: T1550.001, T1098.003, T1528
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Query: OAuth-001
+// Name: High-Risk OAuth Consent Detection
+// Description: Consent grants with dangerous permission scopes
+// Severity: High
+// ----------------------------------------------------------------------------
+let HighRiskScopes = dynamic([
+    "Mail.ReadWrite", "Mail.Send", "Mail.ReadWrite.All",
+    "Files.ReadWrite.All", "Sites.ReadWrite.All",
+    "User.ReadWrite.All", "Directory.ReadWrite.All",
+    "RoleManagement.ReadWrite.Directory", "Application.ReadWrite.All",
+    "AppRoleAssignment.ReadWrite.All", "Group.ReadWrite.All",
+    "Policy.ReadWrite.ConditionalAccess", "PrivilegedAccess.ReadWrite.AzureAD"
+]);
+let MediumRiskScopes = dynamic([
+    "Mail.Read", "Files.ReadWrite", "Calendars.ReadWrite",
+    "Contacts.ReadWrite", "Notes.ReadWrite.All", "Tasks.ReadWrite"
+]);
+AuditLogs
+| where TimeGenerated > ago(7d)
+| where OperationName == "Consent to application"
+| extend ConsentingUser = tostring(InitiatedBy.user.userPrincipalName)
+| extend ConsentIP = tostring(InitiatedBy.user.ipAddress)
+| extend TargetApp = tostring(TargetResources[0].displayName)
+| extend AppId = tostring(TargetResources[0].id)
+| extend ModifiedProps = tostring(TargetResources[0].modifiedProperties)
+// Parse permissions
+| extend HasHighRiskScope = ModifiedProps has_any (HighRiskScopes)
+| extend HasMediumRiskScope = ModifiedProps has_any (MediumRiskScopes)
+| extend HasOfflineAccess = ModifiedProps has "offline_access"
+// Calculate risk score
+| extend RiskScore = 
+    iff(HasHighRiskScope, 5, 0) +
+    iff(HasMediumRiskScope, 2, 0) +
+    iff(HasOfflineAccess, 2, 0)
+| where RiskScore >= 4
+| project
+    TimeGenerated,
+    ConsentingUser,
+    ConsentIP,
+    TargetApp,
+    AppId,
+    RiskScore,
+    HasHighRiskScope,
+    HasMediumRiskScope,
+    HasOfflineAccess,
+    ModifiedProps,
+    CorrelationId
+| order by RiskScore desc, TimeGenerated desc
+
+// ----------------------------------------------------------------------------
+// Query: OAuth-002
+// Name: New Multi-Tenant App with Rapid Consent
+// Description: Consent shortly after application creation
+// Severity: High
+// ----------------------------------------------------------------------------
+let NewApps = AuditLogs
+| where TimeGenerated > ago(14d)
+| where OperationName == "Add application"
+| extend AppId = tostring(TargetResources[0].id)
+| extend AppName = tostring(TargetResources[0].displayName)
+| extend Creator = tostring(InitiatedBy.user.userPrincipalName)
+| extend ServicePrincipalCreator = tostring(InitiatedBy.app.displayName)
+| project AppCreated = TimeGenerated, AppId, AppName, Creator, ServicePrincipalCreator;
+AuditLogs
+| where TimeGenerated > ago(14d)
+| where OperationName == "Consent to application"
+| extend AppId = tostring(TargetResources[0].id)
+| extend AppName = tostring(TargetResources[0].displayName)
+| extend ConsentUser = tostring(InitiatedBy.user.userPrincipalName)
+| extend ConsentIP = tostring(InitiatedBy.user.ipAddress)
+| join kind=inner NewApps on AppId
+| extend HoursSinceCreation = datetime_diff('hour', TimeGenerated, AppCreated)
+| where HoursSinceCreation < 48
+| project
+    ConsentTime = TimeGenerated,
+    ConsentUser,
+    ConsentIP,
+    AppCreated,
+    HoursSinceCreation,
+    AppId,
+    AppName,
+    Creator
+| order by HoursSinceCreation asc
+
+// ----------------------------------------------------------------------------
+// Query: OAuth-003
+// Name: OAuth Consent from Risky Sign-in
+// Description: Consent granted during elevated risk session
+// Severity: High
+// ----------------------------------------------------------------------------
+let RiskySignins = SigninLogs
+| where TimeGenerated > ago(7d)
+| where RiskLevelDuringSignIn in ("medium", "high") or RiskState == "atRisk"
+| where ResultType == 0
+| project SigninTime = TimeGenerated, UserPrincipalName, SigninIP = IPAddress, RiskLevel = RiskLevelDuringSignIn;
+AuditLogs
+| where TimeGenerated > ago(7d)
+| where OperationName == "Consent to application"
+| extend ConsentUser = tostring(InitiatedBy.user.userPrincipalName)
+| extend ConsentIP = tostring(InitiatedBy.user.ipAddress)
+| extend AppName = tostring(TargetResources[0].displayName)
+| extend AppId = tostring(TargetResources[0].id)
+| join kind=inner RiskySignins on $left.ConsentUser == $right.UserPrincipalName
+| where TimeGenerated between (SigninTime - 5m .. SigninTime + 1h)
+| project
+    ConsentTime = TimeGenerated,
+    ConsentUser,
+    ConsentIP,
+    AppName,
+    AppId,
+    SigninTime,
+    SigninIP,
+    RiskLevel,
+    MinutesBetween = datetime_diff('minute', TimeGenerated, SigninTime)
+| order by MinutesBetween asc
+
+// ----------------------------------------------------------------------------
+// Query: OAuth-004
+// Name: OAuth + Device Code Flow Combined Attack
+// Description: Consent following device code authentication
+// Severity: Critical
+// ----------------------------------------------------------------------------
+let DeviceCodeAuth = SigninLogs
+| where TimeGenerated > ago(7d)
+| where AuthenticationProtocol == "deviceCode"
+| where ResultType == 0
+| project AuthTime = TimeGenerated, UserPrincipalName, AuthIP = IPAddress, AuthASN = AutonomousSystemNumber;
+AuditLogs
+| where TimeGenerated > ago(7d)
+| where OperationName == "Consent to application"
+| extend ConsentUser = tostring(InitiatedBy.user.userPrincipalName)
+| extend AppName = tostring(TargetResources[0].displayName)
+| extend AppId = tostring(TargetResources[0].id)
+| extend Permissions = tostring(TargetResources[0].modifiedProperties)
+| join kind=inner DeviceCodeAuth on $left.ConsentUser == $right.UserPrincipalName
+| where TimeGenerated between (AuthTime .. AuthTime + 1h)
+| project
+    ConsentTime = TimeGenerated,
+    ConsentUser,
+    AppName,
+    AppId,
+    Permissions,
+    AuthTime,
+    AuthIP,
+    AuthASN,
+    MinutesBetween = datetime_diff('minute', TimeGenerated, AuthTime)
+| order by MinutesBetween asc
+
+// ----------------------------------------------------------------------------
+// Query: OAuth-005
+// Name: OAuth Application API Activity Monitoring
+// Description: Track API usage from recently consented applications
+// Severity: Medium
+// ----------------------------------------------------------------------------
+let RecentConsents = AuditLogs
+| where TimeGenerated > ago(7d)
+| where OperationName == "Consent to application"
+| extend AppId = tostring(TargetResources[0].id)
+| extend AppName = tostring(TargetResources[0].displayName)
+| extend ConsentUser = tostring(InitiatedBy.user.userPrincipalName)
+| project ConsentTime = TimeGenerated, AppId, AppName, ConsentUser;
+MicrosoftGraphActivityLogs
+| where TimeGenerated > ago(7d)
+| join kind=inner RecentConsents on AppId
+| where TimeGenerated > ConsentTime
+| summarize
+    RequestCount = count(),
+    UniqueEndpoints = dcount(RequestUri),
+    UniqueUsers = dcount(UserId),
+    Endpoints = make_set(RequestUri, 20),
+    Users = make_set(UserId, 20),
+    TotalBytes = sum(ResponseSizeBytes),
+    FirstAccess = min(TimeGenerated),
+    LastAccess = max(TimeGenerated)
+    by AppId, AppName, ConsentTime
+| where RequestCount > 10
+| extend TotalMB = round(TotalBytes / 1048576.0, 2)
+| project
+    AppName,
+    AppId,
+    ConsentTime,
+    FirstAccess,
+    LastAccess,
+    RequestCount,
+    UniqueEndpoints,
+    UniqueUsers,
+    TotalMB,
+    Endpoints
+| order by RequestCount desc
+
+// ----------------------------------------------------------------------------
+// Query: OAuth-006
+// Name: Unverified Publisher App Consent
+// Description: Consent to apps without verified publisher
+// Severity: Medium
+// ----------------------------------------------------------------------------
+AuditLogs
+| where TimeGenerated > ago(30d)
+| where OperationName == "Consent to application"
+| extend ConsentUser = tostring(InitiatedBy.user.userPrincipalName)
+| extend AppId = tostring(TargetResources[0].id)
+| extend AppName = tostring(TargetResources[0].displayName)
+| extend ModifiedProps = parse_json(tostring(TargetResources[0].modifiedProperties))
+// Check for verified publisher status
+| extend VerifiedPublisher = tostring(ModifiedProps[?'verifiedPublisher'])
+| where isempty(VerifiedPublisher) or VerifiedPublisher == "null"
+| summarize
+    ConsentCount = count(),
+    Users = make_set(ConsentUser, 20),
+    FirstConsent = min(TimeGenerated),
+    LastConsent = max(TimeGenerated)
+    by AppId, AppName
+| project
+    AppName,
+    AppId,
+    ConsentCount,
+    Users,
+    FirstConsent,
+    LastConsent
+| order by ConsentCount desc
+
+// ----------------------------------------------------------------------------
+// Query: OAuth-007
+// Name: Bulk Consent Activity (Potential Attack Campaign)
+// Description: Multiple users consenting to same app rapidly
+// Severity: High
+// ----------------------------------------------------------------------------
+AuditLogs
+| where TimeGenerated > ago(7d)
+| where OperationName == "Consent to application"
+| extend ConsentUser = tostring(InitiatedBy.user.userPrincipalName)
+| extend AppId = tostring(TargetResources[0].id)
+| extend AppName = tostring(TargetResources[0].displayName)
+| summarize
+    ConsentCount = count(),
+    UniqueUsers = dcount(ConsentUser),
+    Users = make_set(ConsentUser, 50),
+    FirstConsent = min(TimeGenerated),
+    LastConsent = max(TimeGenerated)
+    by AppId, AppName, bin(TimeGenerated, 1h)
+| where UniqueUsers >= 3
+| extend ConsentDurationMinutes = datetime_diff('minute', LastConsent, FirstConsent)
+| project
+    TimeWindow = TimeGenerated,
+    AppName,
+    AppId,
+    UniqueUsers,
+    ConsentCount,
+    ConsentDurationMinutes,
+    Users,
+    FirstConsent,
+    LastConsent
+| order by UniqueUsers desc
+
+// ----------------------------------------------------------------------------
+// Query: OAuth-008
+// Name: OAuth Token Usage Anomalies
+// Description: Unusual API patterns from OAuth applications
+// Severity: Medium
+// ----------------------------------------------------------------------------
+let BaselineWindow = 30d;
+let DetectionWindow = 24h;
+// Establish baseline
+let Baseline = MicrosoftGraphActivityLogs
+| where TimeGenerated between (ago(BaselineWindow) .. ago(DetectionWindow))
+| summarize
+    AvgDailyRequests = count() / 30.0,
+    AvgDailyEndpoints = dcount(RequestUri) / 30.0
+    by AppId;
+// Current activity
+MicrosoftGraphActivityLogs
+| where TimeGenerated > ago(DetectionWindow)
+| summarize
+    CurrentRequests = count(),
+    CurrentEndpoints = dcount(RequestUri),
+    UniqueUsers = dcount(UserId)
+    by AppId
+| join kind=leftouter Baseline on AppId
+| extend RequestsAnomaly = iff(AvgDailyRequests > 0, CurrentRequests / AvgDailyRequests, 999)
+| extend EndpointsAnomaly = iff(AvgDailyEndpoints > 0, CurrentEndpoints / AvgDailyEndpoints, 999)
+| where RequestsAnomaly > 5 or EndpointsAnomaly > 3 or isempty(AvgDailyRequests)
+| project
+    AppId,
+    CurrentRequests,
+    AvgDailyRequests = round(AvgDailyRequests, 1),
+    RequestsAnomaly = round(RequestsAnomaly, 1),
+    CurrentEndpoints,
+    AvgDailyEndpoints = round(AvgDailyEndpoints, 1),
+    EndpointsAnomaly = round(EndpointsAnomaly, 1),
+    UniqueUsers
+| order by RequestsAnomaly desc
+
+// ----------------------------------------------------------------------------
+// Query: OAuth-009
+// Name: Mail Permission Usage After Consent
+// Description: Track mail access following consent to mail permissions
+// Severity: High
+// ----------------------------------------------------------------------------
+let MailConsents = AuditLogs
+| where TimeGenerated > ago(7d)
+| where OperationName == "Consent to application"
+| extend Permissions = tostring(TargetResources[0].modifiedProperties)
+| where Permissions has_any ("Mail.Read", "Mail.ReadWrite", "Mail.Send")
+| extend AppId = tostring(TargetResources[0].id)
+| extend AppName = tostring(TargetResources[0].displayName)
+| extend ConsentUser = tostring(InitiatedBy.user.userPrincipalName)
+| project ConsentTime = TimeGenerated, AppId, AppName, ConsentUser;
+MicrosoftGraphActivityLogs
+| where TimeGenerated > ago(7d)
+| where RequestUri has_any ("/messages", "/mailFolders", "/sendMail")
+| join kind=inner MailConsents on AppId
+| where TimeGenerated > ConsentTime
+| summarize
+    MailRequests = count(),
+    ReadRequests = countif(RequestMethod == "GET"),
+    SendRequests = countif(RequestUri has "sendMail"),
+    UniqueMailboxes = dcount(UserId),
+    FirstAccess = min(TimeGenerated)
+    by AppId, AppName, ConsentUser, ConsentTime
+| project
+    AppName,
+    AppId,
+    ConsentUser,
+    ConsentTime,
+    FirstAccess,
+    MailRequests,
+    ReadRequests,
+    SendRequests,
+    UniqueMailboxes,
+    HoursToFirstAccess = datetime_diff('hour', FirstAccess, ConsentTime)
+| order by MailRequests desc

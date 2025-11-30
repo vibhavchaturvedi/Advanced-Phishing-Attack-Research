@@ -1,0 +1,208 @@
+// ============================================================================
+// DEVICE CODE PHISHING DETECTION QUERIES
+// Target: Storm-2372, Russian APT clusters
+// MITRE ATT&CK: T1528, T1550.001
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Query: DeviceCode-001
+// Name: Device Code Authentication with Risk Indicators
+// Description: Detects device code authentications with suspicious patterns
+// Severity: Medium-High
+// ----------------------------------------------------------------------------
+let VPSASNs = dynamic([
+    "AS14061", "AS16276", "AS24940", "AS14618", "AS396982",
+    "AS8075", "AS13335", "AS20473", "AS63949", "AS16509"
+]);
+SigninLogs
+| where TimeGenerated > ago(24h)
+| where AuthenticationProtocol == "deviceCode"
+| extend DeviceBrowser = tostring(DeviceDetail.browser)
+| extend DeviceOS = tostring(DeviceDetail.operatingSystem)
+| extend IsVPS = AutonomousSystemNumber in (VPSASNs)
+| extend IsSuspiciousUA = UserAgent has_any ("python", "curl", "wget", "Go-http", "axios")
+| extend IsEmptyBrowser = DeviceBrowser == "" or DeviceBrowser == "Other"
+| extend RiskScore = 
+    toint(IsVPS) * 2 +
+    toint(IsSuspiciousUA) * 2 +
+    toint(IsEmptyBrowser) +
+    toint(RiskLevelDuringSignIn in ("medium", "high")) * 3
+| project 
+    TimeGenerated,
+    UserPrincipalName,
+    IPAddress,
+    Location,
+    AppDisplayName,
+    UserAgent,
+    AutonomousSystemNumber,
+    RiskScore,
+    IsVPS,
+    IsSuspiciousUA,
+    ResultType
+| where ResultType == 0 and RiskScore >= 2
+| order by RiskScore desc, TimeGenerated desc
+
+// ----------------------------------------------------------------------------
+// Query: DeviceCode-002
+// Name: Device Code Token Polling Detection
+// Description: Identifies repeated token polling (attacker waiting for auth)
+// Severity: Medium
+// ----------------------------------------------------------------------------
+AADNonInteractiveUserSignInLogs
+| where TimeGenerated > ago(24h)
+| where ResultType == 50097  // authorization_pending
+| summarize 
+    PollCount = count(),
+    PollStart = min(TimeGenerated),
+    PollEnd = max(TimeGenerated),
+    UniqueIPs = dcount(IPAddress),
+    IPList = make_set(IPAddress, 5)
+    by UserPrincipalName, AppId, AppDisplayName
+| where PollCount > 10
+| extend PollDurationMinutes = datetime_diff('minute', PollEnd, PollStart)
+| where PollDurationMinutes <= 15  // Within device code validity
+| project
+    UserPrincipalName,
+    AppDisplayName,
+    PollCount,
+    PollDurationMinutes,
+    UniqueIPs,
+    IPList,
+    PollStart,
+    PollEnd
+| order by PollCount desc
+
+// ----------------------------------------------------------------------------
+// Query: DeviceCode-003
+// Name: Post-Auth Graph API Reconnaissance
+// Description: Detects sensitive keyword searches after device code auth
+// Severity: High
+// ----------------------------------------------------------------------------
+let SensitiveKeywords = dynamic([
+    "password", "credential", "secret", "admin", "root",
+    "mfa", "2fa", "token", "key", "vpn", "ssh", "api",
+    "aws", "azure", "certificate", "private", "admin"
+]);
+let DeviceCodeUsers = SigninLogs
+| where TimeGenerated > ago(7d)
+| where AuthenticationProtocol == "deviceCode"
+| where ResultType == 0
+| summarize AuthTime = min(TimeGenerated) by UserPrincipalName;
+MicrosoftGraphActivityLogs
+| where TimeGenerated > ago(7d)
+| join kind=inner DeviceCodeUsers on $left.UserId == $right.UserPrincipalName
+| where TimeGenerated > AuthTime
+| where RequestUri has_any ("/messages", "/mailFolders", "/me/drive")
+| where RequestUri has "$search"
+| extend SearchTerm = extract(@"\$search=""?([^""&]+)""?", 1, RequestUri)
+| where SearchTerm has_any (SensitiveKeywords)
+| project
+    TimeGenerated,
+    UserId,
+    RequestUri,
+    SearchTerm,
+    ResponseStatusCode,
+    IPAddress,
+    AuthTime
+| order by TimeGenerated asc
+
+// ----------------------------------------------------------------------------
+// Query: DeviceCode-004  
+// Name: Device Code + Impossible Travel
+// Description: Location anomalies following device code authentication
+// Severity: High
+// ----------------------------------------------------------------------------
+let DeviceCodeAuth = SigninLogs
+| where TimeGenerated > ago(24h)
+| where AuthenticationProtocol == "deviceCode"
+| where ResultType == 0
+| project 
+    AuthTime = TimeGenerated,
+    UserPrincipalName,
+    AuthIP = IPAddress,
+    AuthLocation = Location,
+    AuthASN = AutonomousSystemNumber;
+SigninLogs
+| where TimeGenerated > ago(24h)
+| where ResultType == 0
+| join kind=inner DeviceCodeAuth on UserPrincipalName
+| where TimeGenerated > AuthTime
+| where TimeGenerated < AuthTime + 2h
+| where IPAddress != AuthIP
+| where Location != AuthLocation
+| extend TimeDelta = datetime_diff('minute', TimeGenerated, AuthTime)
+| project
+    UserPrincipalName,
+    AuthTime,
+    AuthIP,
+    AuthLocation,
+    AuthASN,
+    SubsequentTime = TimeGenerated,
+    SubsequentIP = IPAddress,
+    SubsequentLocation = Location,
+    TimeDeltaMinutes = TimeDelta,
+    AppDisplayName
+| order by TimeDeltaMinutes asc
+
+// ----------------------------------------------------------------------------
+// Query: DeviceCode-005
+// Name: Device Registration Post-Authentication
+// Description: Detects attacker device registration for PRT acquisition
+// Severity: Critical
+// ----------------------------------------------------------------------------
+let DeviceCodeAuth = SigninLogs
+| where TimeGenerated > ago(7d)
+| where AuthenticationProtocol == "deviceCode"
+| where ResultType == 0
+| project AuthTime = TimeGenerated, UserPrincipalName, AuthIP = IPAddress;
+AuditLogs
+| where TimeGenerated > ago(7d)
+| where OperationName has_any ("Add device", "Register device", "Add registered owner")
+| extend TargetUser = tostring(TargetResources[0].userPrincipalName)
+| extend DeviceId = tostring(TargetResources[0].id)
+| extend DeviceName = tostring(TargetResources[0].displayName)
+| join kind=inner DeviceCodeAuth on $left.TargetUser == $right.UserPrincipalName
+| where TimeGenerated between (AuthTime .. AuthTime + 6h)
+| project
+    RegistrationTime = TimeGenerated,
+    TargetUser,
+    DeviceId,
+    DeviceName,
+    OperationName,
+    AuthTime,
+    AuthIP,
+    HoursAfterAuth = datetime_diff('hour', TimeGenerated, AuthTime)
+| order by HoursAfterAuth asc
+
+// ----------------------------------------------------------------------------
+// Query: DeviceCode-006
+// Name: Mass Email Download Post-Device Code Auth
+// Description: Bulk email exfiltration detection
+// Severity: Critical
+// ----------------------------------------------------------------------------
+let DeviceCodeUsers = SigninLogs
+| where TimeGenerated > ago(7d)
+| where AuthenticationProtocol == "deviceCode"
+| where ResultType == 0
+| distinct UserPrincipalName;
+MicrosoftGraphActivityLogs
+| where TimeGenerated > ago(7d)
+| where UserId in (DeviceCodeUsers)
+| where RequestUri has "/messages" or RequestUri has "/mailFolders"
+| where RequestMethod == "GET"
+| summarize
+    RequestCount = count(),
+    TotalBytes = sum(ResponseSizeBytes),
+    FirstRequest = min(TimeGenerated),
+    LastRequest = max(TimeGenerated)
+    by UserId, bin(TimeGenerated, 1h)
+| where RequestCount > 100
+| extend TotalMB = round(TotalBytes / 1048576.0, 2)
+| project
+    UserId,
+    TimeWindow = TimeGenerated,
+    RequestCount,
+    TotalMB,
+    FirstRequest,
+    LastRequest
+| order by RequestCount desc

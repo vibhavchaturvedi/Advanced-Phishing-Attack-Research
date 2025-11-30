@@ -1,0 +1,39 @@
+# VPS/Proxy ASN Watchlist for Authentication Monitoring
+# Last Updated: November 2025
+#
+# Usage: Monitor for authentication from these ASNs
+# Note: May have legitimate use cases - tune based on your environment
+#
+# Fields: asn,name,type,risk_level,notes
+
+asn,name,type,risk_level,notes
+AS14061,DigitalOcean LLC,VPS,high,Frequently used in device code and AiTM attacks
+AS16276,OVH SAS,VPS,high,European VPS - common in Storm-2372 campaigns
+AS24940,Hetzner Online GmbH,VPS,high,German hosting - device code infrastructure
+AS14618,Amazon AWS EC2,Cloud,medium,Legitimate business use common - tune carefully
+AS396982,Google Cloud,Cloud,medium,Legitimate use common - monitor for anomalies
+AS8075,Microsoft Azure,Cloud,medium,May be legitimate - correlate with other signals
+AS13335,Cloudflare Inc,CDN/Proxy,medium,Used for proxying - often legitimate
+AS20473,Vultr Holdings LLC,VPS,high,Frequent AiTM infrastructure
+AS63949,Akamai/Linode,VPS,medium,Mixed legitimate and malicious use
+AS46606,Unified Layer,VPS,high,Observed in Storm-2372 campaigns
+AS36352,ColoCrossing,VPS,high,Budget VPS - often malicious
+AS62567,DigitalOcean,VPS,high,Secondary DigitalOcean range
+AS16509,Amazon AWS,Cloud,medium,Secondary AWS range
+AS15169,Google LLC,Cloud,low,Primary Google - mostly legitimate
+AS55256,Linode LLC,VPS,medium,VPS provider
+AS51167,Contabo GmbH,VPS,high,Budget VPS - often malicious
+AS4785,xTom Limited,VPS,high,Privacy-focused hosting
+AS9009,M247 Ltd,VPS,high,UK-based VPS
+AS60068,Datacamp Limited,VPS,high,CDN/hosting
+AS60781,LeaseWeb Netherlands,VPS,medium,Major hosting provider
+AS47583,Hostinger International,VPS,high,Budget hosting
+AS30633,Leaseweb USA,VPS,medium,US hosting
+AS61317,Digital Energy Technologies,VPS,high,Privacy VPS
+AS398101,GoDaddy.com LLC,VPS,medium,Hosting provider
+AS19624,Data Foundry,VPS,medium,US data center
+AS32244,Liquid Web,VPS,medium,Managed hosting
+AS27715,Mediacom Communications,ISP,low,Cable ISP - false positive risk
+AS701,Verizon,ISP,low,Major ISP - false positive risk
+AS7922,Comcast,ISP,low,Major ISP - false positive risk
+AS7018,AT&T,ISP,low,Major ISP - mobile proxy indicator if with VPS patterns

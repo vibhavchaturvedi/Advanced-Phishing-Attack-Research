@@ -1,0 +1,56 @@
+# Suspicious User Agents for Token-Based Phishing Detection
+# Last Updated: November 2025
+#
+# Usage: Match against SigninLogs.UserAgent field
+# Note: These may have legitimate uses - correlate with other indicators
+#
+# Format: user_agent_pattern|risk_level|notes
+
+# HIGH RISK - Strong indicator when combined with device code auth
+python-requests|high|Storm-2372 primary tooling
+python-urllib3|high|Python automation library
+aiohttp|high|Async Python HTTP client
+httpx|high|Modern Python HTTP client
+
+# MEDIUM RISK - Common in automation but may be legitimate
+Go-http-client|medium|Go language HTTP client
+axios|medium|Node.js HTTP client
+node-fetch|medium|Node.js fetch implementation
+got|medium|Node.js HTTP library
+request|medium|Node.js request library
+superagent|medium|Node.js HTTP client
+
+# LOW RISK - Often legitimate but worth monitoring
+curl|low|Command line tool - common in scripts
+wget|low|Command line downloader
+PowerShell|low|Windows automation - often legitimate
+Java|low|Various Java HTTP clients
+okhttp|low|Android/Java HTTP client
+
+# AUTOMATION FRAMEWORKS
+selenium|high|Browser automation - unusual for auth
+puppeteer|high|Headless browser automation
+playwright|high|Browser automation framework
+phantomjs|high|Headless browser - deprecated but still used
+
+# SPECIFIC PATTERNS
+MSAL|low|Microsoft Authentication Library - usually legitimate
+Azure|low|Azure tooling - usually legitimate
+AzureCLI|low|Azure CLI - usually legitimate
+
+# EMPTY/MISSING USER AGENT
+(empty)|medium|Missing UA may indicate custom tooling
+
+# GENERIC/SUSPICIOUS
+Apache-HttpClient|medium|Java HTTP client - unusual for interactive auth
+Jersey|medium|Java REST client
+RestSharp|medium|.NET REST client
+libwww-perl|medium|Perl HTTP library
+LWP::Simple|medium|Perl web client
+Mechanize|high|Web automation library
+Scrapy|high|Web scraping framework
+
+# BOT PATTERNS
+bot|low|Generic bot indicator
+crawler|low|Web crawler
+spider|low|Web spider

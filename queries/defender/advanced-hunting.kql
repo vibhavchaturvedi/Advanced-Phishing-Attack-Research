@@ -1,0 +1,287 @@
+// ============================================================================
+// MICROSOFT DEFENDER XDR ADVANCED HUNTING QUERIES
+// Cross-product hunting for advanced phishing attacks
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Query: XDR-001
+// Name: Email to Phishing Infrastructure Correlation
+// Description: Correlate email link clicks with subsequent suspicious activity
+// Products: Microsoft Defender for Office 365, Defender for Endpoint
+// ----------------------------------------------------------------------------
+let PhishingIndicators = dynamic([
+    "blob.core.windows.net", "sharepoint.com", "onedrive.live.com"
+]);
+EmailUrlInfo
+| where Timestamp > ago(24h)
+| where Url has_any (PhishingIndicators)
+| join kind=inner (
+    EmailEvents
+    | where Timestamp > ago(24h)
+    | where DeliveryAction == "Delivered"
+) on NetworkMessageId
+| join kind=inner (
+    UrlClickEvents
+    | where Timestamp > ago(24h)
+    | where ActionType == "ClickAllowed"
+) on NetworkMessageId
+| project 
+    EmailTime = Timestamp,
+    RecipientEmailAddress,
+    Subject,
+    SenderFromAddress,
+    Url,
+    ClickTime = Timestamp1
+| join kind=leftouter (
+    IdentityLogonEvents
+    | where Timestamp > ago(24h)
+    | where LogonType == "Interactive"
+    | where isnotempty(RiskLevelDuringSignIn)
+) on $left.RecipientEmailAddress == $right.AccountUpn
+| where Timestamp2 > ClickTime
+| where Timestamp2 < ClickTime + 1h
+| project
+    RecipientEmailAddress,
+    Subject,
+    Url,
+    ClickTime,
+    SignInTime = Timestamp2,
+    RiskLevel = RiskLevelDuringSignIn
+
+// ----------------------------------------------------------------------------
+// Query: XDR-002
+// Name: Device Code Auth with Endpoint Correlation
+// Description: Correlate device code authentication with endpoint activity
+// Products: Microsoft Entra ID, Defender for Endpoint
+// ----------------------------------------------------------------------------
+IdentityLogonEvents
+| where Timestamp > ago(7d)
+| where Protocol == "Device code"
+| where ActionType == "LogonSuccess"
+| project 
+    AuthTime = Timestamp,
+    AccountUpn,
+    AuthIPAddress = IPAddress,
+    Application
+| join kind=leftouter (
+    DeviceNetworkEvents
+    | where Timestamp > ago(7d)
+    | where RemoteUrl has "graph.microsoft.com"
+) on $left.AccountUpn == $right.InitiatingProcessAccountName
+| where Timestamp > AuthTime
+| where Timestamp < AuthTime + 4h
+| summarize
+    GraphAPIConnections = count(),
+    UniqueEndpoints = dcount(RemoteUrl)
+    by AccountUpn, AuthTime, AuthIPAddress
+| where GraphAPIConnections > 10
+
+// ----------------------------------------------------------------------------
+// Query: XDR-003
+// Name: HTML Smuggling and Blob URI Detection
+// Description: Detect browser-based HTML file creation indicative of smuggling
+// Products: Defender for Endpoint
+// ----------------------------------------------------------------------------
+DeviceFileEvents
+| where Timestamp > ago(24h)
+| where InitiatingProcessFileName in~ (
+    "msedge.exe", "chrome.exe", "firefox.exe", "iexplore.exe"
+)
+| where FileName endswith ".html" or FileName endswith ".htm" or FileName endswith ".hta"
+| where FolderPath has_any ("Downloads", "Temp", "AppData\\Local\\Temp")
+| project
+    FileCreationTime = Timestamp,
+    DeviceName,
+    FileName,
+    FolderPath,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine,
+    SHA256
+| join kind=leftouter (
+    DeviceNetworkEvents
+    | where Timestamp > ago(24h)
+    | where RemoteUrl has_any ("blob.core.windows.net", "sharepoint.com")
+    | project DeviceName, NetworkTime = Timestamp, RemoteUrl
+) on DeviceName
+| where abs(datetime_diff('second', FileCreationTime, NetworkTime)) < 300
+| project
+    FileCreationTime,
+    DeviceName,
+    FileName,
+    RelatedUrl = RemoteUrl,
+    NetworkTime,
+    SHA256
+
+// ----------------------------------------------------------------------------
+// Query: XDR-004  
+// Name: Post-Compromise Email Exfiltration
+// Description: Detect mass email access following suspicious authentication
+// Products: Microsoft Entra ID, Microsoft Graph
+// ----------------------------------------------------------------------------
+IdentityLogonEvents
+| where Timestamp > ago(7d)
+| where ActionType == "LogonSuccess"
+| where Protocol == "Device code" or isnotempty(RiskLevelDuringSignIn)
+| project AuthTime = Timestamp, AccountUpn, AuthIP = IPAddress, RiskLevel = RiskLevelDuringSignIn
+| join kind=inner (
+    CloudAppEvents
+    | where Timestamp > ago(7d)
+    | where ActionType in ("MailItemsAccessed", "FileDownloaded", "FileSyncDownloadedFull")
+    | summarize 
+        AccessCount = count(),
+        UniqueItems = dcount(ObjectId)
+        by AccountObjectId, bin(Timestamp, 1h)
+) on $left.AccountUpn == $right.AccountObjectId
+| where Timestamp > AuthTime
+| where AccessCount > 100
+| project
+    AccountUpn,
+    AuthTime,
+    AuthIP,
+    RiskLevel,
+    DataAccessTime = Timestamp,
+    AccessCount,
+    UniqueItems
+
+// ----------------------------------------------------------------------------
+// Query: XDR-005
+// Name: Inbox Rule Manipulation Detection
+// Description: Detect malicious inbox rules created post-compromise
+// Products: Defender for Office 365, Microsoft Entra ID
+// ----------------------------------------------------------------------------
+let SuspiciousRulePatterns = dynamic([
+    "ForwardTo", "RedirectTo", "DeleteMessage", "MoveToFolder", "MarkAsRead"
+]);
+CloudAppEvents
+| where Timestamp > ago(7d)
+| where ActionType == "New-InboxRule" or ActionType == "Set-InboxRule"
+| extend RuleParameters = tostring(RawEventData)
+| where RuleParameters has_any (SuspiciousRulePatterns)
+| project RuleTime = Timestamp, AccountObjectId, ActionType, RuleParameters
+| join kind=inner (
+    IdentityLogonEvents
+    | where Timestamp > ago(7d)
+    | where ActionType == "LogonSuccess"
+    | where Protocol == "Device code" 
+        or isnotempty(RiskLevelDuringSignIn)
+        or IPAddress in (dynamic(["suspicious-ips"]))  // Add known bad IPs
+    | project AuthTime = Timestamp, AccountUpn, AuthIP = IPAddress
+) on $left.AccountObjectId == $right.AccountUpn
+| where RuleTime > AuthTime
+| where RuleTime < AuthTime + 24h
+| project
+    AccountObjectId,
+    AuthTime,
+    AuthIP,
+    RuleTime,
+    ActionType,
+    RuleParameters,
+    HoursAfterAuth = datetime_diff('hour', RuleTime, AuthTime)
+
+// ----------------------------------------------------------------------------
+// Query: XDR-006
+// Name: OAuth Application Consent with Usage
+// Description: Track OAuth apps from consent through actual data access
+// Products: Microsoft Entra ID, Cloud App Security
+// ----------------------------------------------------------------------------
+IdentityDirectoryEvents
+| where Timestamp > ago(14d)
+| where ActionType == "Consent to application"
+| extend AppId = tostring(parse_json(AdditionalFields).AppId)
+| extend AppName = tostring(parse_json(AdditionalFields).AppDisplayName)
+| extend ConsentScopes = tostring(parse_json(AdditionalFields).Permissions)
+| project ConsentTime = Timestamp, AccountUpn = TargetAccountUpn, AppId, AppName, ConsentScopes
+| join kind=leftouter (
+    CloudAppEvents
+    | where Timestamp > ago(14d)
+    | where isnotempty(Application)
+    | summarize
+        TotalActions = count(),
+        ActionTypes = make_set(ActionType),
+        FirstAction = min(Timestamp),
+        LastAction = max(Timestamp)
+        by Application, AccountObjectId
+) on $left.AppName == $right.Application, $left.AccountUpn == $right.AccountObjectId
+| where TotalActions > 0
+| project
+    AccountUpn,
+    AppName,
+    AppId,
+    ConsentScopes,
+    ConsentTime,
+    FirstAction,
+    LastAction,
+    TotalActions,
+    ActionTypes
+
+// ----------------------------------------------------------------------------
+// Query: XDR-007
+// Name: VPS-Originated Attack Chain
+// Description: Full attack chain starting from VPS infrastructure
+// Products: All Microsoft 365 Defender products
+// ----------------------------------------------------------------------------
+let VPSASNs = dynamic(["14061", "16276", "24940", "14618", "20473"]);
+IdentityLogonEvents
+| where Timestamp > ago(7d)
+| where ActionType == "LogonSuccess"
+| extend ASN = tostring(parse_json(AdditionalFields).AutonomousSystemNumber)
+| where ASN in (VPSASNs)
+| project AuthTime = Timestamp, AccountUpn, AuthIP = IPAddress, ASN, Application
+| join kind=leftouter (
+    CloudAppEvents
+    | where Timestamp > ago(7d)
+    | where ActionType in ("MailItemsAccessed", "FileDownloaded", "New-InboxRule")
+    | project ActionTime = Timestamp, ActionType, AccountObjectId, ObjectName
+) on $left.AccountUpn == $right.AccountObjectId
+| where ActionTime > AuthTime
+| where ActionTime < AuthTime + 24h
+| summarize
+    PostAuthActions = count(),
+    ActionTypes = make_set(ActionType),
+    FirstPostAuthAction = min(ActionTime)
+    by AccountUpn, AuthTime, AuthIP, ASN
+| where PostAuthActions > 5
+| project
+    AccountUpn,
+    AuthTime,
+    AuthIP,
+    ASN,
+    PostAuthActions,
+    ActionTypes,
+    MinutesToFirstAction = datetime_diff('minute', FirstPostAuthAction, AuthTime)
+
+// ----------------------------------------------------------------------------
+// Query: XDR-008
+// Name: Comprehensive Phishing Attack Hunt
+// Description: Multi-signal hunt across all available telemetry
+// Products: Full Microsoft 365 Defender stack
+// ----------------------------------------------------------------------------
+let TimeRange = 7d;
+// Email indicators
+let SuspiciousEmails = EmailEvents
+| where Timestamp > ago(TimeRange)
+| where Subject has_any ("device", "code", "verify", "secure", "encrypted")
+| where DeliveryAction == "Delivered"
+| distinct RecipientEmailAddress;
+// Authentication anomalies
+let SuspiciousAuth = IdentityLogonEvents
+| where Timestamp > ago(TimeRange)
+| where Protocol == "Device code" or isnotempty(RiskLevelDuringSignIn)
+| where ActionType == "LogonSuccess"
+| distinct AccountUpn;
+// Data access patterns
+let DataAccess = CloudAppEvents
+| where Timestamp > ago(TimeRange)
+| where ActionType in ("MailItemsAccessed", "FileDownloaded")
+| summarize AccessCount = count() by AccountObjectId
+| where AccessCount > 100
+| distinct AccountObjectId;
+// Combine signals
+union
+    (SuspiciousEmails | extend SignalType = "SuspiciousEmail", Account = RecipientEmailAddress),
+    (SuspiciousAuth | extend SignalType = "SuspiciousAuth", Account = AccountUpn),
+    (DataAccess | extend SignalType = "HighDataAccess", Account = AccountObjectId)
+| summarize Signals = make_set(SignalType), SignalCount = dcount(SignalType) by Account
+| where SignalCount >= 2
+| project Account, SignalCount, Signals
+| order by SignalCount desc
